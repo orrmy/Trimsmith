@@ -10,10 +10,11 @@ A small, native macOS video cutter. Mark the parts you want to keep, then export
 - Automatic selections from IN/OUT points, undo/redo, and before/after boundary previews.
 - A separate local working copy for every import; original recordings remain unchanged.
 - Every audio track retained, with reviewed conversion when needed for compatibility.
+- Saved editing projects and recovery of completed exports when saving fails.
 
 ## Download
 
-Release downloads will be published on the [Releases page](https://github.com/orrmy/Trimsmith/releases). Open the DMG and drag Trimsmith into Applications. A self-contained release includes FFmpeg and ffprobe; Homebrew is not required for users.
+Download the latest version from the [Releases page](https://github.com/orrmy/Trimsmith/releases/latest). Open the DMG and drag Trimsmith into Applications. A self-contained release includes FFmpeg and ffprobe; Homebrew is not required for users.
 
 Requires **macOS 14 or later**. Universal releases support Apple Silicon and Intel. Public release downloads are Developer ID-signed and notarized; development candidates are labeled separately.
 
@@ -23,6 +24,11 @@ Requires **macOS 14 or later**. Universal releases support Apple Silicon and Int
 2. Review any conversion or omitted content, then let the working copy and keyframe index finish.
 3. Press **I** for IN and **O** for OUT. Selections appear automatically; extra markers remain editable.
 4. Choose Lossless or Frame-exact and press **Command-E** to select the output format and encoding settings.
+5. Press **Command-S** to save a project for later editing; use **Command-Shift-S** to save a separate copy.
+
+Frame-exact exports copy every audio track unchanged from the working copy by default. Audio cuts follow packet boundaries, so brief gaps, clicks, or small timing differences can occur at joins. Enable **Exact audio cuts** in the export dialog to trim decoded audio and explicitly re-encode it (AAC at 192 kb/s, or 24-bit PCM with ProRes). Choose MOV when the original audio format cannot be preserved in MP4.
+
+If saving an export fails (for example, a disconnected network volume), the completed video is kept locally. Use **Recover Exports** in the status bar or **File → Recover Completed Exports…** to retry saving, choose another location, or reveal the completed file in Finder. Recovery also works after restarting the app. Cancelling a save keeps the completed video; cancelling an unfinished encode does not produce a recoverable export. Local recovery copies are removed only after a successful save or explicit discard.
 
 **Space** plays/pauses. **Left/Right** step frames; **Shift-Left/Right** jump keyframes; **Command-Left/Right** select cut points. **1–5** choose speed; **Up/Down** change it. **Backspace** deletes a selected cut point. **Command-Z** undoes edits and deliberate playhead moves.
 
@@ -50,7 +56,7 @@ The tests generate local media and exercise import preservation/conversion, all 
 
 ## Current limits
 
-One source file per session; selections export in source order. Edits are held in memory, with no saved project format. Extra video tracks, subtitles, chapters, and attachments are reported as omissions. HDR copying is supported where Apple can play it; HDR encoding is not implemented. Playback compatibility depends on Apple’s media frameworks. Lossless output checks are advisory and cannot guarantee every frame or audio sample in a damaged recording.
+One source file per window; selections export in source order. Save Project (⌘S) writes a `.trimsmith` package containing the prepared video, cut points, export settings, playback position, and speed. Projects can be as large as the working video and reopen without the original recording. Opening another file, closing the window, or quitting asks about unsaved cut points and export settings; exporting a video does not save the project. The app currently uses one editing window. Extra video tracks, subtitles, chapters, and attachments are reported as omissions. HDR copying is supported where Apple can play it; HDR encoding is not implemented. Playback compatibility depends on Apple’s media frameworks. Lossless output checks are advisory and cannot guarantee every frame or audio sample in a damaged recording.
 
 ## License
 

@@ -6,6 +6,7 @@ struct ImportReport {
     enum Outcome { case copied, converted, omitted, explanation }
     let text: String
     let outcome: Outcome
+    var audioIndex: Int? = nil
 }
 
 /// An inspected source plus the proposed copy/conversion policy, omissions, and optional
@@ -21,12 +22,22 @@ struct ImportPlan: Identifiable {
     let fieldOrder: String
     var deinterlace = false
     var convertVideo: Bool
-    var convertAudio: Bool { audioTracks.contains { $0.needsConversion } }
+    var optionalAudioConversions: Set<Int> = []
+    var requiredAudioConversions: Set<Int> = []
+    var convertAudio: Bool { audioTracks.contains { convertsAudio($0) } }
     var omissions: [String]
     var reason: String?
     var isInterlaced: Bool { ["tt", "bb", "tb", "bt"].contains(fieldOrder) }
     var encodesVideo: Bool { convertVideo || deinterlace }
-    var needsConfirmation: Bool { encodesVideo || convertAudio || isInterlaced || !omissions.isEmpty || reason != nil }
+    var needsConfirmation: Bool { encodesVideo || !audioTracks.isEmpty || isInterlaced || !omissions.isEmpty || reason != nil }
+    /// Keeps compatible audio by default, applying only requested or required AAC conversions.
+    func convertsAudio(_ track: AudioTrack) -> Bool {
+        requiresAudioConversion(track) || optionalAudioConversions.contains(track.index)
+    }
+    /// Locks conversion when the codec policy or the prepared track's playback check requires it.
+    func requiresAudioConversion(_ track: AudioTrack) -> Bool {
+        track.needsConversion || requiredAudioConversions.contains(track.index)
+    }
     /// Provides the review text without presentation metadata for plain-text consumers.
     var summary: [String] { reports.map(\.text) }
 
@@ -45,10 +56,10 @@ struct ImportPlan: Identifiable {
         if audioTracks.isEmpty { lines.append(ImportReport(text: "No audio track.", outcome: .explanation)) }
         for track in audioTracks {
             let details = [track.codec, track.language, track.title].compactMap { $0 }.joined(separator: ", ")
-            lines.append(ImportReport(text: track.needsConversion
+            lines.append(ImportReport(text: convertsAudio(track)
                 ? "Audio track \(track.index) (\(details)): convert to AAC at 192 kb/s. Audio quality will change."
                 : "Audio track \(track.index) (\(details)): copy without re-encoding.",
-                outcome: track.needsConversion ? .converted : .copied))
+                outcome: convertsAudio(track) ? .converted : .copied, audioIndex: track.index))
         }
         lines += omissions.map { ImportReport(text: $0, outcome: .omitted) }
         if let reason { lines.append(ImportReport(text: reason, outcome: .explanation)) }
@@ -99,12 +110,22 @@ struct ImportEngine {
         let audioTracks = AudioTrack.all(in: streams)
         let videoCodec = video["codec_name"] as? String ?? "unknown"
         let pixelFormat = video["pix_fmt"] as? String ?? ""
+        // A container can announce a codec even when usable video data is missing.
+        // Reject unknown essentials before mistaking them for a format needing conversion.
+        guard !["", "unknown", "none"].contains(videoCodec),
+              let width = video["width"] as? Int, width > 0,
+              let height = video["height"] as? Int, height > 0,
+              !["", "unknown", "none"].contains(pixelFormat) else {
+            throw MediaError(message: "This file is probably corrupted. Trimsmith couldn't determine the video's basic format information, so the import was cancelled. Your original file is unchanged.")
+        }
         let transfer = video["color_transfer"] as? String ?? ""
         let isHDR = ["smpte2084", "arib-std-b67"].contains(transfer)
-        // Codec names alone do not imply Apple playback support. Restrict copied
-        // chroma/bit-depth combinations conservatively, then check the actual asset.
+        // Codec names alone do not imply Apple playback support. Restrict H.264/HEVC
+        // chroma/bit-depth combinations conservatively. MPEG-2 can be copied into MOV;
+        // the existing Apple playback check offers conversion if that asset is unsupported.
         let copyVideo = (videoCodec == "h264" && ["yuv420p", "yuvj420p"].contains(pixelFormat)) ||
-            (videoCodec == "hevc" && ["yuv420p", "yuv420p10le"].contains(pixelFormat)) || videoCodec == "prores"
+            (videoCodec == "hevc" && ["yuv420p", "yuv420p10le"].contains(pixelFormat)) ||
+            ["prores", "mpeg2video"].contains(videoCodec)
         guard copyVideo || !isHDR else {
             throw MediaError(message: "This HDR video needs conversion, which Trimsmith does not support yet. Convert it externally first. Your original is unchanged.")
         }
@@ -164,8 +185,8 @@ struct ImportEngine {
             if plan.videoCodec == "hevc" { args += ["-tag:v", "hvc1"] }
         }
         for (output, track) in plan.audioTracks.enumerated() {
-            args += ["-c:a:\(output)", track.needsConversion ? "aac" : "copy"]
-            if track.needsConversion { args += ["-b:a:\(output)", "192k"] }
+            args += ["-c:a:\(output)", plan.convertsAudio(track) ? "aac" : "copy"]
+            if plan.convertsAudio(track) { args += ["-b:a:\(output)", "192k"] }
             args += track.metadataArguments(output: output, quickTime: true)
         }
         // Default FFmpeg timestamp processing removes initial container offsets and

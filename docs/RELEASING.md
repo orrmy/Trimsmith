@@ -31,7 +31,7 @@ For diagnostics, redirect output to `build/tools.log`. A failed build keeps its 
 python3 scripts/build-release.py --development --arch universal
 ```
 
-This creates a self-contained app in a unique `Trimsmith-release-*` folder in the macOS temporary directory and a styled, read-only compressed DMG in `dist/0.1.0-universal-dev/`, alongside a matching tool-source archive and `SHA256SUMS.txt`. These are development candidates, not notarized public downloads. No release is uploaded automatically.
+This creates a self-contained app in a unique `Trimsmith-release-*` folder in the macOS temporary directory and a styled, read-only compressed DMG in `dist/0.2.0-universal-dev/`, alongside a matching tool-source archive and `SHA256SUMS.txt`. These are development candidates, not notarized public downloads. No release is uploaded automatically.
 
 The DMG contains the app, an Applications-folder symlink, and a background with drag instructions. `dmgbuild` writes Finder layout metadata directly; it does not need to manipulate an open Finder window.
 
@@ -62,7 +62,7 @@ Then build a public release candidate:
 ```sh
 SIGN_IDENTITY="Developer ID Application: YOUR NAME (TEAMID)" \
 NOTARY_PROFILE="Trimsmith" \
-python3 scripts/build-release.py --arch universal --version 0.1.0 --build-number 25
+python3 scripts/build-release.py --arch universal --version 0.2.0 --build-number 35
 ```
 
 The pipeline signs nested tools before the app, uses hardened runtime and secure timestamps, checks architecture slices/load paths/deployment targets, notarizes and staples the app, builds/signs/notarizes/staples the DMG, and verifies the disk image. Any failed step stops publication. Artifact directories are not overwritten automatically. Public builds require a clean committed checkout; `BuildInfo.json` records the source revision and build number inside the app.
@@ -80,11 +80,11 @@ Original Trimsmith files are 0BSD. FFmpeg/x264/x265 in this configuration are GP
 Authenticate as the repository owner (`gh auth login`), then push the tested source to `orrmy/Trimsmith`. Keep release artifacts in GitHub Releases, not Git history. Create the version tag from the exact commit used to build the package, and upload all three artifacts together:
 
 ```sh
-git tag v0.1.0
-git push origin v0.1.0
-gh release create v0.1.0 --repo orrmy/Trimsmith --draft \
-  --title "Trimsmith 0.1.0" --notes-file docs/RELEASE_NOTES_0.1.0.md \
-  dist/0.1.0-universal/*
+git tag v0.2.0
+git push origin v0.2.0
+gh release create v0.2.0 --repo orrmy/Trimsmith --draft \
+  --title "Trimsmith 0.2.0" --notes-file docs/RELEASE_NOTES_0.2.0.md \
+  dist/0.2.0-universal/*
 ```
 
 Inspect and test the mounted downloaded DMG, the app copied into Applications, and the source/checksum downloads before publishing the draft. A second Mac without Homebrew is useful for final validation. Verify playback, seeking, importing, both cut modes, codec choices, all audio tracks, cancellation, and quitting. A successful notarization is not a functional test.

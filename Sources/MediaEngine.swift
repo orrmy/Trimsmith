@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import AudioToolbox
 
 /// A kept interval in seconds: start is included and end is excluded.
 struct Clip: Identifiable, Equatable, Codable {
@@ -63,14 +64,14 @@ enum CutTimeline {
 }
 
 /// Chooses whether edit boundaries expand to keyframes or use the marked frames.
-enum ExportMode: String, CaseIterable, Identifiable {
+enum ExportMode: String, CaseIterable, Identifiable, Codable {
     case lossless = "Lossless"
     case exact = "Frame-exact"
     var id: String { rawValue }
 }
 
 /// The video encoding choices offered in the save dialog, including unchanged stream copy.
-enum ExportCodec: String, CaseIterable {
+enum ExportCodec: String, CaseIterable, Codable {
     case lossless = "Lossless (copy streams)"
     case h264 = "H.264"
     case hevc = "HEVC (H.265)"
@@ -86,7 +87,7 @@ enum ExportCodec: String, CaseIterable {
 }
 
 /// Supported 4:2:2 ProRes profiles, using FFmpeg prores_ks profile numbers.
-enum ProResProfile: Int, CaseIterable {
+enum ProResProfile: Int, CaseIterable, Codable {
     case proxy = 0, lt, standard, hq
     var title: String {
         switch self {
@@ -99,11 +100,13 @@ enum ProResProfile: Int, CaseIterable {
 }
 
 /// Video encoder settings and the corresponding audio policy for a single export.
-struct ExportSettings: Equatable {
+struct ExportSettings: Equatable, Codable {
     var codec: ExportCodec
     var crf: Int
     var tune = ""
     var proResProfile: ProResProfile = .standard
+    var exactAudio = false
+    private enum CodingKeys: String, CodingKey { case codec, crf, tune, proResProfile, exactAudio }
     /// Supplies codec-specific starting quality: HEVC CRF 22, otherwise CRF 18 where applicable.
     static func defaults(for codec: ExportCodec) -> ExportSettings {
         ExportSettings(codec: codec, crf: codec == .hevc ? 22 : 18)
@@ -142,9 +145,21 @@ struct ExportSettings: Equatable {
             return ["-c:v", "prores_ks", "-profile:v", String(proResProfile.rawValue), "-pix_fmt", "yuv422p10le", "-fps_mode", "vfr"]
         }
     }
-    /// Uses 24-bit PCM with ProRes and AAC at 192 kb/s per track for other encoded exports.
+    /// Re-encodes only when exact audio cuts were explicitly selected; copying uses a separate input.
     var audioArguments: [String] {
         codec == .prores ? ["-c:a", "pcm_s24le"] : ["-c:a", "aac", "-b:a", "192k"]
+    }
+}
+
+extension ExportSettings {
+    /// Older projects have no audio policy; preserve their working-copy audio by default when reopened.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        codec = try values.decode(ExportCodec.self, forKey: .codec)
+        crf = try values.decode(Int.self, forKey: .crf)
+        tune = try values.decodeIfPresent(String.self, forKey: .tune) ?? ""
+        proResProfile = try values.decodeIfPresent(ProResProfile.self, forKey: .proResProfile) ?? .standard
+        exactAudio = try values.decodeIfPresent(Bool.self, forKey: .exactAudio) ?? false
     }
 }
 
@@ -155,9 +170,23 @@ struct AudioTrack {
     let language: String?
     let title: String?
     let disposition: String
-    /// Whether this audio codec falls outside the conservative Apple-compatible copy list.
+    /// Requires AAC only for codecs outside the MOV playback policy on this Mac.
     var needsConversion: Bool {
-        !["aac", "alac", "mp3", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_f64le"].contains(codec)
+        if ["aac", "alac", "mp3", "pcm_s8", "pcm_u8", "pcm_s16le", "pcm_s16be",
+            "pcm_s24le", "pcm_s24be", "pcm_s32le", "pcm_s32be", "pcm_f32le",
+            "pcm_f32be", "pcm_f64le", "pcm_f64be", "pcm_alaw", "pcm_mulaw"].contains(codec) { return false }
+        // MOV supports Dolby audio, but decoder availability varies with macOS.
+        // Query installed decoders rather than forcing every recording through AAC.
+        if codec == "ac3" { return !Self.hasDecoder(kAudioFormatAC3) }
+        if codec == "eac3" { return !Self.hasDecoder(kAudioFormatEnhancedAC3) }
+        return true
+    }
+    /// Checks whether Core Audio exposes an installed decoder for a MOV-compatible format.
+    private static func hasDecoder(_ format: AudioFormatID) -> Bool {
+        var format = format
+        var size: UInt32 = 0
+        return AudioFormatGetPropertyInfo(kAudioFormatProperty_Decoders,
+            UInt32(MemoryLayout<AudioFormatID>.size), &format, &size) == noErr && size > 0
     }
     /// Reads one ffprobe audio stream whose numeric index has already been checked.
     init(_ stream: [String: Any]) {
@@ -453,6 +482,7 @@ struct MediaEngine {
     /// advisory issues.
     @discardableResult
     static func export(source: URL, clips: [Clip], mode: ExportMode, destination: URL, tools: Toolchain, expectedVideoFrames: Int? = nil, settings suppliedSettings: ExportSettings? = nil,
+                       protectedURLs: [URL] = [],
                        progress: @escaping @Sendable (Double, String) async -> Void) async throws -> ExportResult {
         try validate(clips)
         let settings = suppliedSettings ?? ExportSettings.defaults(for: mode)
@@ -462,14 +492,22 @@ struct MediaEngine {
         try fm.createDirectory(at: work, withIntermediateDirectories: true)
         // Joining/faststart stays local. Saving to a slow volume is a separate,
         // byte-measured phase rather than an unobservable part of FFmpeg muxing.
-        let staged = work.appendingPathComponent("joined." + destination.pathExtension)
-        defer { try? fm.removeItem(at: work) }
+        var recovery = try RecoverableExport.create(destination: destination, protectedURLs: [source] + protectedURLs)
+        let staged = recovery.preparingURL
+        var completed = false
+        defer {
+            try? fm.removeItem(at: work)
+            if !completed { try? recovery.discard() }
+        }
         if settings.codec != .lossless {
             try await exportEncoded(source: source, clips: clips, staged: staged, work: work, tools: tools, settings: settings, progress: progress)
-            try Task.checkCancellation()
-            try await save(staged, to: destination, progress: progress)
+            try fm.moveItem(at: staged, to: recovery.url)
+            completed = true
+            recovery.details.reviewNotes = []
+            try? recovery.writeMetadata()
+            let result = try await saveRecoveredExport(recovery, to: destination, progress: progress)
             await progress(1, "Export complete")
-            return ExportResult()
+            return result
         }
         var audioTracks: [AudioTrack] = []
         var audioMetadataUnavailable = false
@@ -503,14 +541,46 @@ struct MediaEngine {
         }
         joinArgs += ["-movflags", "+faststart", staged.path]
         _ = try await Command().run(tools.ffmpeg, joinArgs)
+        // Rename only after FFmpeg finishes successfully. From here on, neither
+        // cancellation nor a failed check/save may delete the completed local file.
+        try fm.moveItem(at: staged, to: recovery.url)
+        completed = true
         try Task.checkCancellation()
         await progress(-1, "Checking lossless export…")
-        var result = try await verifyLossless(output: staged, clips: clips, expectedVideoFrames: expectedVideoFrames, tools: tools)
+        var result: ExportResult
+        do { result = try await verifyLossless(output: recovery.url, clips: clips, expectedVideoFrames: expectedVideoFrames, tools: tools) }
+        catch is CancellationError { throw CancellationError() }
+        catch {
+            // Definite empty/video-less outputs are not recoverable completed videos.
+            try? recovery.discard()
+            throw error
+        }
         if audioMetadataUnavailable { result.reviewNotes.append("Audio track labels and default-track flags could not be verified.") }
-        try Task.checkCancellation()
-        try await save(staged, to: destination, progress: progress)
+        recovery.details.reviewNotes = result.reviewNotes
+        try? recovery.writeMetadata()
+        try await saveRecoveredExport(recovery, to: destination, progress: progress)
         await progress(1, result.needsReview ? "Export saved · check playback" : "Export complete")
         return result
+    }
+
+    /// Retries only destination copying; the completed encode and verification notes survive failures.
+    @discardableResult
+    static func saveRecoveredExport(_ item: RecoverableExport, to destination: URL,
+                                   progress: @escaping @Sendable (Double, String) async -> Void) async throws -> ExportResult {
+        var recovery = item
+        do {
+            try recovery.validateDestination(destination)
+            recovery.details.destination = destination
+            try? recovery.writeMetadata()
+            try await save(recovery.url, to: destination, progress: progress)
+        } catch {
+            throw ExportSaveFailure(recovery: recovery,
+                reason: error is CancellationError ? "Saving was cancelled." : error.localizedDescription)
+        }
+        // Destination publication succeeded; failure to clean up must not misreport
+        // the successfully saved video as an export failure.
+        try? recovery.discard()
+        return recovery.result
     }
 
     /// Copies to a hidden sibling file, synchronizes it, and publishes only after success and a
@@ -644,9 +714,7 @@ struct MediaEngine {
         return merged
     }
 
-    /// Trims decoded video and every audio track, concatenates once, and encodes to the requested
-    /// settings.
-    /// Encoding audio once avoids introducing AAC priming at every segment join.
+    /// Encodes exact video cuts, copying audio packets by default or filtering/re-encoding audio on request.
     static func exportEncoded(source: URL, clips: [Clip], staged: URL, work: URL, tools: Toolchain, settings: ExportSettings,
                             progress: @escaping @Sendable (Double, String) async -> Void) async throws {
         let probe = try await Command().run(tools.ffprobe, ["-v", "error", "-show_streams", "-of", "json", source.path])
@@ -658,23 +726,51 @@ struct MediaEngine {
         guard !["smpte2084", "arib-std-b67"].contains(transfer) else {
             throw MediaError(message: "Video re-encoding does not support HDR yet. Use Lossless stream copy to preserve this video's HDR, or convert it to SDR first.")
         }
+        let copiedAudio: (url: URL, origin: Double)?
+        var clockSamples: [Int] = []
+        if !settings.exactAudio && !audioTracks.isEmpty {
+            if staged.pathExtension.lowercased() == "mp4",
+               audioTracks.contains(where: { !["aac", "alac", "mp3", "ac3", "eac3"].contains($0.codec) }) {
+                throw MediaError(message: "This audio format cannot be preserved in the selected MP4 export. Choose MOV to keep the audio unchanged, or explicitly enable Exact audio cuts to re-encode it.")
+            }
+            await progress(-1, "Aligning copied audio to video cuts…")
+            let timing = try await index(source: source, tools: tools)
+            clockSamples = clips.map { clip in
+                let frames = timing.packetTimes.filter { $0 >= clip.start && $0 < clip.end }
+                // concat estimates a video's final frame duration from its average
+                // spacing. Make a silent clock at least that long; both the filter
+                // and copied audio then use this same explicit segment duration.
+                let span = frames.count > 1 ? (frames.last! - frames.first!) * Double(frames.count) / Double(frames.count - 1) : 0
+                return Int(ceil(max(clip.duration, span) * 48000 - 0.000001))
+            }
+            copiedAudio = try await prepareCopiedAudio(source: source, clips: clips,
+                segmentDurations: clockSamples.map { Double($0) / 48000 }, tracks: audioTracks, work: work, tools: tools, progress: progress)
+        } else { copiedAudio = nil }
+        let filteredAudio = settings.exactAudio ? audioTracks : []
         var filters: [String] = []
         let count = clips.count
         // Split explicitly: each trim needs its own copy of the decoded source stream.
         filters.append("[0:v:0]split=\(count)" + (0..<count).map { "[vs\($0)]" }.joined())
-        for audio in audioTracks.indices {
+        for audio in filteredAudio.indices {
             filters.append("[0:a:\(audio)]asplit=\(count)" + (0..<count).map { "[as\(audio)_\($0)]" }.joined())
         }
         for (index, clip) in clips.enumerated() {
             filters.append("[vs\(index)]trim=start=\(number(clip.start)):end=\(number(clip.end)),setpts=PTS-STARTPTS,pad=ceil(iw/2)*2:ceil(ih/2)*2[v\(index)]")
-            for audio in audioTracks.indices {
+            for audio in filteredAudio.indices {
                 filters.append("[as\(audio)_\(index)]atrim=start=\(number(clip.start)):end=\(number(clip.end)),asetpts=PTS-STARTPTS[a\(audio)_\(index)]")
+            }
+            if copiedAudio != nil {
+                // This track is only a timing reference and is discarded, never
+                // encoded or mixed into the user's copied audio.
+                filters.append("anullsrc=r=48000:cl=mono,atrim=end_sample=\(clockSamples[index]),asetpts=PTS-STARTPTS[clock\(index)]")
             }
         }
         let inputs = (0..<count).map { segment in
-            "[v\(segment)]" + audioTracks.indices.map { "[a\($0)_\(segment)]" }.joined()
+            "[v\(segment)]" + (copiedAudio != nil ? "[clock\(segment)]" : filteredAudio.indices.map { "[a\($0)_\(segment)]" }.joined())
         }.joined()
-        filters.append(inputs + "concat=n=\(count):v=1:a=\(audioTracks.count)[vout]" + audioTracks.indices.map { "[aout\($0)]" }.joined())
+        filters.append(inputs + "concat=n=\(count):v=1:a=\(copiedAudio != nil ? 1 : filteredAudio.count)[vout]" +
+            (copiedAudio != nil ? "[clockout]" : filteredAudio.indices.map { "[aout\($0)]" }.joined()))
+        if copiedAudio != nil { filters.append("[clockout]anullsink") }
         let script = work.appendingPathComponent("exact.fffilter")
         try filters.joined(separator: ";\n").write(to: script, atomically: true, encoding: .utf8)
         let report = work.appendingPathComponent("exact-progress")
@@ -691,14 +787,20 @@ struct MediaEngine {
         // Load the graph from a file without growing argv for long cut lists.
         // The general -/ option syntax replaces filter_complex_script, removed in FFmpeg 9.
         var args = ["-hide_banner", "-v", "warning", "-nostdin", "-y", "-progress", report.path,
-                    "-t", number(clips.last!.end), "-i", source.path, "-/filter_complex", script.path,
-                    "-map", "[vout]"]
+                    "-t", number(clips.last!.end), "-i", source.path]
+        if let copiedAudio {
+            // FFmpeg normally subtracts an input's start_time. Restore this input's
+            // origin so the first track's initial packet gap does not shift every track.
+            args += ["-itsoffset", number(copiedAudio.origin), "-f", "concat", "-safe", "1", "-i", copiedAudio.url.path]
+        }
+        args += ["-/filter_complex", script.path, "-map", "[vout]"]
         for audio in audioTracks.indices {
-            args += ["-map", "[aout\(audio)]", "-map_metadata:s:a:\(audio)", "0:s:a:\(audio)"]
+            args += ["-map", settings.exactAudio ? "[aout\(audio)]" : "1:a:\(audio)", "-map_metadata:s:a:\(audio)", "0:s:a:\(audio)"]
             args += audioTracks[audio].metadataArguments(output: audio, quickTime: staged.pathExtension.lowercased() == "mov")
         }
         args += settings.videoArguments
-        if !audioTracks.isEmpty { args += settings.audioArguments }
+        if copiedAudio != nil { args += ["-enc_time_base:v", "1:60000"] }
+        if !audioTracks.isEmpty { args += settings.exactAudio ? settings.audioArguments : ["-c:a", "copy"] }
         args += ["-movflags", "+faststart", staged.path]
         do {
             _ = try await Command().run(tools.ffmpeg, args)
@@ -707,6 +809,41 @@ struct MediaEngine {
             monitor.cancel(); await monitor.value
             throw error
         }
+    }
+
+    /// Copies complete audio packets per segment and explicitly anchors every join to the video edit timeline.
+    static func prepareCopiedAudio(source: URL, clips: [Clip], segmentDurations: [Double], tracks: [AudioTrack], work: URL, tools: Toolchain,
+                                   progress: @escaping @Sendable (Double, String) async -> Void) async throws -> (url: URL, origin: Double) {
+        var entries = ["ffconcat version 1.0"]
+        for (index, clip) in clips.enumerated() {
+            try Task.checkCancellation()
+            await progress(-1, "Copying audio for segment \(index + 1) of \(clips.count)…")
+            let name = "audio-\(index).mov"
+            let output = work.appendingPathComponent(name)
+            // Input seeking limits disk reads; output -ss 0 drops negative preroll
+            // packets without decoding audio. Positive gaps and track offsets remain intact.
+            var args = ["-hide_banner", "-v", "warning", "-nostdin", "-y", "-ss", number(clip.start), "-i", source.path,
+                        "-ss", "0", "-t", number(clip.duration)]
+            for track in tracks { args += ["-map", "0:\(track.index)"] }
+            args += ["-c:a", "copy", "-avoid_negative_ts", "disabled", output.path]
+            _ = try await Command().run(tools.ffmpeg, args)
+            let metadata = try await Command().run(tools.ffprobe, ["-v", "error", "-show_streams", "-of", "json", output.path])
+            let json = try JSONSerialization.jsonObject(with: metadata) as? [String: Any]
+            let copied = AudioTrack.all(in: json?["streams"] as? [[String: Any]] ?? [])
+            guard copied.count == tracks.count, zip(copied, tracks).allSatisfy({ $0.0.codec == $0.1.codec }) else {
+                throw MediaError(message: "One of the selections has no copyable audio packets for every track. Lengthen that selection or enable Exact audio cuts to re-encode audio.")
+            }
+            // Actual packet spans vary by codec and cut. Never use their rounded
+            // container durations to position subsequent segments: that would accumulate drift.
+            entries += ["file '\(name)'", "inpoint 0", "duration \(number(segmentDurations[index]))"]
+        }
+        let list = work.appendingPathComponent("audio.ffconcat")
+        try (entries.joined(separator: "\n") + "\n").write(to: list, atomically: true, encoding: .utf8)
+        let metadata = try await Command().run(tools.ffprobe, ["-v", "error", "-f", "concat", "-safe", "1", "-i", list.path,
+            "-show_entries", "format=start_time", "-of", "json"])
+        let json = try JSONSerialization.jsonObject(with: metadata) as? [String: Any]
+        let origin = Double((json?["format"] as? [String: Any])?["start_time"] as? String ?? "0") ?? 0
+        return (list, origin.isFinite ? origin : 0)
     }
     /// Formats precise FFmpeg timestamps with a decimal point regardless of the user’s locale.
     static func number(_ time: Double) -> String { String(format: "%.9f", locale: Locale(identifier: "en_US_POSIX"), time) }

@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="${APP_OUTPUT:-$ROOT/build/Trimsmith.app}"
 ARCHS="${ARCHS:-$(uname -m)}"
-VERSION="${VERSION:-0.1.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-25}"
+VERSION="${VERSION:-0.2.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-35}"
 IDENTITY="${SIGN_IDENTITY:--}"
 if [[ ! "$ROOT/Resources/AppIcon.icns" -nt "$ROOT/Branding/IconConcepts/trimsmith-craftsman-v1.png" ]]; then
   "$ROOT/scripts/build-icon.sh"
@@ -18,8 +18,8 @@ for arch in $ARCHS; do
   SLICE="$ROOT/build/Trimsmith-$arch"
   xcrun swiftc -swift-version 5 -O -target "$arch-apple-macosx14.0" \
     -module-cache-path "$ROOT/build/module-cache" \
-    "$ROOT/Sources/MediaEngine.swift" "$ROOT/Sources/ImportEngine.swift" "$ROOT/Sources/BoundaryPreview.swift" \
-    "$ROOT/Sources/EditorModel.swift" "$ROOT/Sources/ExportControls.swift" "$ROOT/Sources/AppDelegate.swift" \
+    "$ROOT/Sources/MediaEngine.swift" "$ROOT/Sources/ExportRecovery.swift" "$ROOT/Sources/ImportEngine.swift" "$ROOT/Sources/BoundaryPreview.swift" \
+    "$ROOT/Sources/EditorModel.swift" "$ROOT/Sources/EditingProject.swift" "$ROOT/Sources/ExportControls.swift" "$ROOT/Sources/AppDelegate.swift" \
     "$ROOT/Sources/EditorControls.swift" "$ROOT/Sources/TrimsmithApp.swift" -o "$SLICE"
   SLICES+=("$SLICE")
 done
@@ -36,10 +36,17 @@ info = {
     'CFBundlePackageType': 'APPL', 'CFBundleShortVersionString': version, 'CFBundleVersion': build,
     'LSMinimumSystemVersion': '14.0', 'NSHighResolutionCapable': True,
     'CFBundleDocumentTypes': [
+        {'CFBundleTypeName': 'Trimsmith Project', 'CFBundleTypeRole': 'Editor', 'LSHandlerRank': 'Owner',
+         'LSItemContentTypes': ['org.trimsmith.project'], 'CFBundleTypeExtensions': ['trimsmith'], 'LSTypeIsPackage': True},
         {'CFBundleTypeName': 'Trimsmith Video', 'CFBundleTypeRole': 'Viewer', 'LSHandlerRank': 'Alternate',
          'LSItemContentTypes': ['public.movie', 'public.video'], 'CFBundleTypeExtensions': ['mp4', 'mov', 'm4v']},
         {'CFBundleTypeName': 'Video for Local Import', 'CFBundleTypeRole': 'Viewer', 'LSHandlerRank': 'Alternate',
          'CFBundleTypeExtensions': ['mkv', 'ts', 'mts', 'm2ts', 'avi', 'webm', 'mpg', 'mpeg', 'vob', 'flv', 'mxf', 'wmv']}
+    ],
+    'UTExportedTypeDeclarations': [
+        {'UTTypeIdentifier': 'org.trimsmith.project', 'UTTypeDescription': 'Trimsmith Project',
+         'UTTypeConformsTo': ['com.apple.package'],
+         'UTTypeTagSpecification': {'public.filename-extension': ['trimsmith']}}
     ]
 }
 (Path(app) / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))

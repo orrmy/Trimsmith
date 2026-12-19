@@ -202,6 +202,10 @@ final class EditorModel: ObservableObject {
     @Published var exportWarning: String?
     @Published var exportNeedsReview = false
     @Published var lastExport: URL?
+    @Published private(set) var recoverableExports: [RecoverableExport] = []
+    @Published var showExportRecovery = false
+    @Published private(set) var choosingRecoveryDestination = false
+    var canManageExportRecovery: Bool { !loading && !scanning && !exporting && !savingProject && !choosingRecoveryDestination }
     @Published var canStepBack = false
     @Published var canStepForward = false
     private var itemObservation: NSKeyValueObservation?
@@ -214,6 +218,135 @@ final class EditorModel: ObservableObject {
     private var workingCopy: WorkingCopy?
     private var activeAsset: AVURLAsset?
     private var loadID = UUID()
+    @Published private(set) var projectURL: URL?
+    @Published private(set) var savingProject = false
+    private var savedEdits = ProjectEdits(cutPoints: [], mode: .lossless, exportSettings: [:])
+    private var restoringProject: (request: UUID, url: URL, document: EditingProject)?
+    private var checkingReplacement = false
+    private var confirmingDiscard = false
+    weak var editorWindow: NSWindow?
+    /// Waits for SwiftUI/native sheets to detach before attaching another to the editor.
+    private func projectDialogWindow() async -> NSWindow? {
+        guard let window = editorWindow else {
+            error = "The editing window is not available. Your edits have been kept."
+            return nil
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while window.attachedSheet != nil {
+            guard Date() < deadline else {
+                error = "Close the current dialog before continuing. Your edits have been kept."
+                return nil
+            }
+            do { try await Task.sleep(nanoseconds: 20_000_000) }
+            catch { return nil }
+        }
+        return window
+    }
+    /// Presents a nonblocking native alert, allowing SwiftUI and main-actor work to keep running.
+    private func projectAlert(_ alert: NSAlert) async -> NSApplication.ModalResponse? {
+        guard let window = await projectDialogWindow() else { return nil }
+        return await withCheckedContinuation { continuation in
+            alert.beginSheetModal(for: window) { response in continuation.resume(returning: response) }
+        }
+    }
+    /// Captures content changes separately from transient playback and selection state.
+    private var projectEdits: ProjectEdits {
+        ProjectEdits(cutPoints: cutPoints, mode: mode,
+                     exportSettings: Dictionary(uniqueKeysWithValues: exportSettingsByMode.map { ($0.key.rawValue, $0.value) }))
+    }
+    var hasUnsavedChanges: Bool { source != nil && projectEdits != savedEdits }
+    var canSaveProject: Bool { ready && !exporting && !savingProject }
+
+    /// Presents Save/Discard/Cancel before destructive navigation; a failed or cancelled save vetoes it.
+    func confirmDiscardChanges() async -> Bool {
+        guard !choosingRecoveryDestination else { return false }
+        guard !confirmingDiscard else { return false }
+        confirmingDiscard = true
+        defer { confirmingDiscard = false }
+        guard !savingProject else {
+            let alert = NSAlert()
+            alert.messageText = "The project is still being saved."
+            alert.informativeText = "Wait for saving to finish before closing or opening another file."
+            _ = await projectAlert(alert)
+            return false
+        }
+        guard hasUnsavedChanges else { return true }
+        // Restore the existing session if a replacement import is still in progress,
+        // so Save remains usable rather than offering a button that cannot work.
+        if loading || scanning { cancelLoading() }
+        player.pause(); playing = false
+        let alert = NSAlert()
+        alert.messageText = "Save changes to this editing project?"
+        alert.informativeText = "Your cut points and export settings have unsaved changes. Exporting a video does not save the editing project."
+        alert.addButton(withTitle: "Save…")
+        alert.addButton(withTitle: "Discard Changes")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons[2].keyEquivalent = "\u{1b}"
+        let response = await projectAlert(alert)
+        AppDelegate.traceLifecycle("Unsaved-changes response: \(response?.rawValue ?? -1)")
+        switch response {
+        case .alertFirstButtonReturn: return await saveProject()
+        case .alertSecondButtonReturn: return true
+        default: return false
+        }
+    }
+
+    /// Saves an editing package with its prepared media; Save As leaves the previous package intact.
+    @discardableResult
+    func saveProject(asNew: Bool = false) async -> Bool {
+        guard canSaveProject, let originalSource else { return false }
+        var destination = asNew ? nil : projectURL
+        if destination == nil {
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [UTType(exportedAs: "org.trimsmith.project", conformingTo: .package)]
+            panel.allowsOtherFileTypes = false
+            panel.nameFieldStringValue = (projectURL ?? originalSource).deletingPathExtension().lastPathComponent + ".trimsmith"
+            panel.message = "The project includes the prepared video so it can be reopened independently of the original. It may be as large as the video."
+            guard let window = await projectDialogWindow() else { return false }
+            let response = await withCheckedContinuation { continuation in
+                panel.beginSheetModal(for: window) { response in continuation.resume(returning: response) }
+            }
+            guard response == .OK, let url = panel.url else { return false }
+            destination = url
+        }
+        guard let destination else { return false }
+        return await saveProject(to: destination)
+    }
+
+    /// Writes a snapshot to an explicit package URL, also allowing persistence checks without dialogs.
+    @discardableResult
+    func saveProject(to destination: URL) async -> Bool {
+        guard canSaveProject, let source, let originalSource else { return false }
+        let target = destination.standardizedFileURL.resolvingSymlinksInPath()
+        // Protect not only the source itself but any enclosing folder/package.
+        guard destination.pathExtension.lowercased() == "trimsmith",
+              ![source, originalSource].contains(where: {
+                  let path = $0.standardizedFileURL.resolvingSymlinksInPath().path
+                  return path == target.path || path.hasPrefix(target.path + "/")
+              }) else {
+            error = "Choose a new .trimsmith project location outside your source video."
+            return false
+        }
+        let snapshot = projectEdits
+        let document = EditingProject(originalSource: originalSource, duration: duration, edits: snapshot,
+            position: min(duration, max(0, position)), speedIndex: speedIndex, selectedCutID: selectedCutID,
+            selectedSegmentID: selectedSegmentID, importDescription: importDescription)
+        savingProject = true
+        status = "Saving project and working video…"
+        defer { savingProject = false }
+        do {
+            // Copying a long recording must not block the main actor or the window's event loop.
+            try await Task.detached(priority: .userInitiated) { try document.write(to: destination, media: source) }.value
+            projectURL = destination
+            savedEdits = snapshot
+            status = "Saved project \(destination.lastPathComponent)"
+            return !hasUnsavedChanges
+        } catch {
+            self.error = "Could not save the editing project: " + error.localizedDescription
+            status = "Project save failed · edits retained"
+            return false
+        }
+    }
     var displayName: String {
         if let importingName { return importingName }
         if let originalSource { return originalSource.lastPathComponent }
@@ -229,6 +362,7 @@ final class EditorModel: ObservableObject {
     init(tools suppliedTools: Toolchain? = nil) {
         editUndoManager.groupsByEvent = false
         do { tools = try suppliedTools ?? Toolchain.locate() } catch { self.error = error.localizedDescription }
+        refreshRecoverableExports()
         observer = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 1.0 / 60, preferredTimescale: 60000), queue: .main) { [weak self] time in
             Task { @MainActor in
                 guard let self, self.ready else { return }
@@ -244,7 +378,7 @@ final class EditorModel: ObservableObject {
     func openPanel() {
         guard !exporting else { return }
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.movie, .video, .data]
+        panel.allowedContentTypes = [.movie, .video, .data, UTType(exportedAs: "org.trimsmith.project", conformingTo: .package)]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         if panel.runModal() == .OK, let url = panel.url { open(url) }
@@ -252,6 +386,33 @@ final class EditorModel: ObservableObject {
     /// Starts an isolated import request, preserving the existing edit until its replacement is
     /// fully prepared.
     func open(_ url: URL) {
+        guard !showExportRecovery, !choosingRecoveryDestination else {
+            status = "Close export recovery before opening another file."
+            return
+        }
+        AppDelegate.traceLifecycle("Editor open requested: modified=\(hasUnsavedChanges), reviewing=\(confirmingDiscard), exporting=\(exporting)")
+        guard !exporting else {
+            error = "Wait for the current export to finish or cancel it before opening another video."
+            return
+        }
+        guard !checkingReplacement else { return }
+        if !hasUnsavedChanges && !savingProject && !confirmingDiscard {
+            beginOpening(url)
+            return
+        }
+        checkingReplacement = true
+        Task {
+            defer { checkingReplacement = false }
+            guard await confirmDiscardChanges() else { return }
+            // A completed alert's callback can precede its sheet detaching. Starting
+            // SwiftUI's import sheet in that callback would attach two sheets at once.
+            guard await projectDialogWindow() != nil else { return }
+            beginOpening(url)
+        }
+    }
+    /// Begins an authorized replacement, retaining the previous session until preparation succeeds.
+    private func beginOpening(_ url: URL) {
+        AppDelegate.traceLifecycle("Beginning replacement import")
         guard !exporting else {
             error = "Wait for the current export to finish or cancel it before opening another video."
             return
@@ -266,16 +427,36 @@ final class EditorModel: ObservableObject {
         loadTask = Task {
             do {
                 guard let tools else { throw MediaError(message: "FFmpeg is missing. Install FFmpeg, then reopen Trimsmith.") }
+                if url.pathExtension.lowercased() == "trimsmith" {
+                    let document = try await Task.detached(priority: .userInitiated) {
+                        try EditingProject.read(from: url)
+                    }.value
+                    let media = url.appendingPathComponent("Media.mov")
+                    let plan = try await ImportEngine.inspect(media, tools: tools)
+                    try Task.checkCancellation()
+                    guard loadID == request else { return }
+                    restoringProject = (request, url, document)
+                    let copy = try WorkingCopy(name: document.originalSource.deletingPathExtension().lastPathComponent)
+                    // Preserve the saved timeline byte-for-byte; remuxing again could shift timestamps.
+                    try await Task.detached(priority: .userInitiated) {
+                        try FileManager.default.copyItem(at: media, to: copy.url)
+                    }.value
+                    try Task.checkCancellation()
+                    guard loadID == request else { return }
+                    await prepare(plan, request: request, tools: tools, existingCopy: copy)
+                    return
+                }
                 let plan = try await ImportEngine.inspect(url, tools: tools)
                 try Task.checkCancellation()
                 guard loadID == request else { return }
                 if plan.needsConfirmation {
+                    AppDelegate.traceLifecycle("Replacement import awaiting review")
                     pendingImport = plan; status = "Review import changes"
                 } else { await prepare(plan, request: request, tools: tools) }
             } catch { finishLoadError(error, request: request) }
         }
     }
-    /// Continues only the currently reviewed import, including its chosen deinterlacing option.
+    /// Continues the currently reviewed import with its video and per-track audio choices.
     func confirmImport(_ selection: ImportPlan? = nil) {
         guard let pending = pendingImport, let tools, !exporting else { return }
         guard selection == nil || selection?.id == pending.id else { return }
@@ -286,16 +467,18 @@ final class EditorModel: ObservableObject {
     }
     /// Creates, checks, and indexes a replacement, then commits it and resets history only after
     /// success.
-    private func prepare(_ plan: ImportPlan, request: UUID, tools: Toolchain) async {
+    private func prepare(_ plan: ImportPlan, request: UUID, tools: Toolchain, existingCopy: WorkingCopy? = nil) async {
         do {
             loading = true; importing = true; importProgress = plan.duration > 0 ? 0 : nil
             status = plan.encodesVideo || plan.convertAudio ? "Converting local working copy…" : "Creating local working copy…"
-            let copy = try await ImportEngine.prepare(plan, tools: tools) { value in
+            let copy: WorkingCopy
+            if let existingCopy { copy = existingCopy }
+            else { copy = try await ImportEngine.prepare(plan, tools: tools) { value in
                 Task { @MainActor [weak self] in
                     guard let self, self.loadID == request, self.importing else { return }
                     self.importProgress = value
                 }
-            }
+            } }
             try Task.checkCancellation()
             guard loadID == request else { return }
             importing = false; status = "Checking local working copy…"
@@ -303,7 +486,36 @@ final class EditorModel: ObservableObject {
             activeAsset = asset
             let playable = try await asset.load(.isPlayable)
             let tracks = try await asset.loadTracks(withMediaType: .video)
+            let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+            guard audioTracks.count == plan.audioTracks.count else {
+                throw MediaError(message: "The working copy did not retain every audio track. Import was cancelled; your original is unchanged.")
+            }
+            let isProjectRestore = restoringProject?.request == request
+            // An asset can be playable even when an individual audio track is not.
+            // Match source order (preserved by -map) so only rejected tracks need AAC.
+            var audioFallback = plan
+            for (ordinal, track) in audioTracks.enumerated() {
+                let decodable = try await track.load(.isDecodable)
+                if !decodable {
+                    guard !isProjectRestore else {
+                        throw MediaError(message: "This Mac cannot decode an audio track in the saved project's working video. The project has not been changed. Open the original video separately to review conversion options.")
+                    }
+                    let sourceTrack = plan.audioTracks[ordinal]
+                    guard !plan.convertsAudio(sourceTrack) else {
+                        throw MediaError(message: "Apple could not decode converted audio track \(sourceTrack.index). Import was cancelled; your original is unchanged.")
+                    }
+                    audioFallback.requiredAudioConversions.insert(sourceTrack.index)
+                }
+            }
+            if audioFallback.requiredAudioConversions != plan.requiredAudioConversions {
+                audioFallback.reason = "Apple could not decode some copied audio tracks. Those tracks require AAC conversion for playback in Trimsmith; other compatible tracks can remain unchanged."
+                pendingImport = audioFallback
+                activeAsset = nil; status = "Review audio conversion"; return
+            }
             guard playable, !tracks.isEmpty else {
+                guard !isProjectRestore else {
+                    throw MediaError(message: "This Mac cannot play the saved project's working video. The project has not been changed. Open the original video separately to review conversion options.")
+                }
                 if !plan.convertVideo {
                     pendingImport = try plan.convertingVideo(reason: "Apple could not play the copied video. Converting the video may improve compatibility.")
                     activeAsset = nil; status = "Review video conversion"; return
@@ -312,6 +524,10 @@ final class EditorModel: ObservableObject {
             }
             let length = try await asset.load(.duration).seconds
             guard length.isFinite && length > 0 else { throw MediaError(message: "The working copy has no usable video duration. Your original is unchanged.") }
+            let restoration = restoringProject.flatMap { $0.request == request ? $0 : nil }
+            if let restoration, abs(restoration.document.duration - length) > 0.01 {
+                throw MediaError(message: "The project's video duration no longer matches its saved edits. Import was cancelled to protect your cut points.")
+            }
             try Task.checkCancellation()
             guard loadID == request else { return }
             loading = false; scanning = true; status = "Indexing local working copy…"
@@ -347,9 +563,29 @@ final class EditorModel: ObservableObject {
             importDescription = "Local working copy · " + (plan.encodesVideo ? (plan.deinterlace ? "video deinterlaced to H.264" : "video converted to H.264") : "video copied losslessly") +
                 (plan.audioTracks.isEmpty ? "" : " · \(plan.audioTracks.count) " + (plan.audioTracks.count == 1 ? "audio track" : "audio tracks") + (plan.convertAudio ? " (some converted to AAC)" : " copied"))
             indexingProgress = 1; scanning = false; activeAsset = nil; importingName = nil
+            projectURL = nil
+            exportSettingsByMode = [:]
+            if let restoration {
+                let document = restoration.document
+                originalSource = document.originalSource
+                cutPoints = document.edits.cutPoints
+                mode = document.edits.mode
+                exportSettingsByMode = Dictionary(uniqueKeysWithValues: document.edits.exportSettings.compactMap { key, value in
+                    ExportMode(rawValue: key).map { ($0, value) }
+                })
+                selectedCutID = cutPoints.contains { $0.id == document.selectedCutID } ? document.selectedCutID : nil
+                selectedSegmentID = selections.contains { $0.id == document.selectedSegmentID } ? document.selectedSegmentID : nil
+                selectSpeed(document.speedIndex)
+                seek(document.position, recordHistory: false)
+                importDescription = document.importDescription
+                projectURL = restoration.url
+            }
+            restoringProject = nil
+            savedEdits = projectEdits
             status = keyframes.isEmpty ? "No keyframes found · use Frame-exact export" : "\(keyframes.count) keyframes · local copy ready"
             previewCache = [:]; previewCacheOrder = []
             recordingEdits = true
+            AppDelegate.traceLifecycle("Replacement import committed")
             schedulePreviews()
         } catch { finishLoadError(error, request: request) }
     }
@@ -357,6 +593,7 @@ final class EditorModel: ObservableObject {
     private func finishLoadError(_ failure: Error, request: UUID) {
         guard loadID == request else { return }
         loading = false; scanning = false; importing = false; importingName = nil; pendingImport = nil; activeAsset = nil
+        restoringProject = nil
         if failure is CancellationError { status = "Import cancelled" }
         else { error = failure.localizedDescription; status = "Import failed · original unchanged" }
         schedulePreviews()
@@ -365,6 +602,7 @@ final class EditorModel: ObservableObject {
     /// editing session.
     func cancelLoading(clearEditor: Bool = false) {
         endScrubbing()
+        restoringProject = nil
         loadID = UUID()
         loadTask?.cancel(); loadTask = nil
         activeAsset?.cancelLoading(); activeAsset = nil
@@ -380,6 +618,7 @@ final class EditorModel: ObservableObject {
             source = nil; originalSource = nil; workingCopy = nil; mediaIndex = nil
             cutPoints = []; selectedCutID = nil; selectedSegmentID = nil
             keyframes = []; duration = 0; position = 0
+            projectURL = nil
             canStepBack = false; canStepForward = false; importDescription = ""
         } else { schedulePreviews() }
     }
@@ -555,27 +794,110 @@ final class EditorModel: ObservableObject {
             }) else {
                 throw MediaError(message: "Choose a new filename to keep your source video safe.")
             }
+            if let projectURL {
+                let projectPath = projectURL.standardizedFileURL.resolvingSymlinksInPath().path
+                let outputPath = destination.standardizedFileURL.resolvingSymlinksInPath().path
+                guard outputPath != projectPath, !outputPath.hasPrefix(projectPath + "/") else {
+                    throw MediaError(message: "Export outside the saved project package to keep its working video safe.")
+                }
+            }
             player.pause(); playing = false; exporting = true; progress = -1; lastExport = nil
             exportWarning = nil; exportNeedsReview = false; error = nil
             let expectedVideoFrames = mediaIndex?.frameCount(in: snapshot)
             let selectedMode = mode
             exportTask = Task {
                 do {
-                    let result = try await MediaEngine.export(source: source, clips: snapshot, mode: selectedMode, destination: destination, tools: tools, expectedVideoFrames: expectedVideoFrames, settings: settings) { value, message in
+                    let result = try await MediaEngine.export(source: source, clips: snapshot, mode: selectedMode, destination: destination, tools: tools, expectedVideoFrames: expectedVideoFrames, settings: settings,
+                        protectedURLs: [originalSource, projectURL].compactMap { $0 }) { value, message in
                         await MainActor.run { self.progress = value; self.status = message }
                     }
                     lastExport = destination
                     exportNeedsReview = result.needsReview
                     exportWarning = result.warningMessage
                     status = "Saved \(destination.lastPathComponent)" + (result.needsReview ? " · check playback" : "")
-                } catch is CancellationError { status = "Export cancelled" }
+                } catch let failure as ExportSaveFailure {
+                    self.error = failure.localizedDescription
+                    status = "Completed export kept locally · recover to save without encoding again"
+                } catch is CancellationError { status = "Export cancelled · completed output, if any, kept for recovery" }
                 catch { self.error = error.localizedDescription; status = "Export failed" }
+                refreshRecoverableExports()
                 exporting = false
             }
         } catch { self.error = error.localizedDescription }
     }
     /// Cancels the export task; its engine removes temporary and unpublished output.
     func cancelExport() { exportTask?.cancel() }
+    /// Reloads durable completed exports, including those left by an earlier app session.
+    func refreshRecoverableExports() {
+        do { recoverableExports = try RecoverableExport.pending() }
+        catch { self.error = "Could not read completed export recovery: " + error.localizedDescription }
+    }
+    /// Opens the completed-video manager without allowing it to overlap import or save sheets.
+    func reviewRecoverableExports() {
+        guard canManageExportRecovery else { return }
+        refreshRecoverableExports()
+        showExportRecovery = !recoverableExports.isEmpty
+    }
+    /// Retries the original destination using the finished local file, without invoking FFmpeg.
+    func retryRecoveredExport(_ item: RecoverableExport) {
+        guard canManageExportRecovery else { return }
+        showExportRecovery = false
+        saveRecoveredExport(item, to: item.destination)
+    }
+    /// Collects a new destination after dismissing recovery, retaining the existing container format.
+    func saveRecoveredExportElsewhere(_ item: RecoverableExport) {
+        guard canManageExportRecovery else { return }
+        showExportRecovery = false
+        choosingRecoveryDestination = true
+        Task {
+            defer { choosingRecoveryDestination = false }
+            guard let window = await projectDialogWindow() else { return }
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = item.details.fileExtension == "mp4" ? [.mpeg4Movie] : [.quickTimeMovie]
+            panel.allowsOtherFileTypes = false
+            panel.nameFieldStringValue = item.destination.lastPathComponent
+            panel.message = "The video is already encoded. Trimsmith will only copy the completed file to this location."
+            let response = await withCheckedContinuation { continuation in
+                panel.beginSheetModal(for: window) { response in continuation.resume(returning: response) }
+            }
+            guard response == .OK, let destination = panel.url else { return }
+            choosingRecoveryDestination = false
+            saveRecoveredExport(item, to: destination)
+        }
+    }
+    /// Saves a recovered file with normal byte progress and cancellation, keeping it on every failure.
+    private func saveRecoveredExport(_ item: RecoverableExport, to destination: URL) {
+        guard canManageExportRecovery else { return }
+        player.pause(); playing = false; exporting = true; progress = 0
+        error = nil; exportWarning = nil; lastExport = nil
+        status = "Saving completed export…"
+        exportTask = Task {
+            defer { exporting = false; refreshRecoverableExports() }
+            guard await projectDialogWindow() != nil else { return }
+            do {
+                let result = try await MediaEngine.saveRecoveredExport(item, to: destination) { value, message in
+                    await MainActor.run { self.progress = value; self.status = message }
+                }
+                lastExport = destination
+                exportNeedsReview = result.needsReview
+                exportWarning = result.warningMessage
+                status = "Saved \(destination.lastPathComponent) without encoding again"
+            } catch {
+                self.error = error.localizedDescription
+                status = "Completed export kept locally · saving did not finish"
+            }
+        }
+    }
+    /// Reveals the completed local video, allowing playback or a manual copy outside Trimsmith.
+    func revealRecoveredExport(_ item: RecoverableExport) {
+        NSWorkspace.shared.activateFileViewerSelecting([item.url])
+    }
+    /// Removes a completed local export only after the recovery view's explicit discard confirmation.
+    func discardRecoveredExport(_ item: RecoverableExport) {
+        guard canManageExportRecovery else { return }
+        do { try item.discard(); refreshRecoverableExports() }
+        catch { self.error = "Could not discard the completed export: " + error.localizedDescription }
+    }
     /// Cancels previews/import and waits for export cleanup without waiting on stalled asset
     /// metadata requests.
     func shutdown() async {

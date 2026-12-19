@@ -20,6 +20,8 @@ final class ExportAccessory: NSObject {
     private let tuneRow = NSStackView()
     private let profileRow = NSStackView()
     private let formatRow = NSStackView()
+    private let audioRow = NSStackView()
+    private let exactAudioCheckbox = ExportCheckbox(title: "Exact audio cuts (re-encodes audio)")
     private var descriptionLabel: NSTextField { view.descriptionLabel }
     private var formats: [UTType] = []
 
@@ -68,6 +70,10 @@ final class ExportAccessory: NSObject {
         profilePopup.addItems(withTitles: ProResProfile.allCases.map(\.title))
         configure(profileRow, label: "Profile:", controls: [profilePopup])
         for controlRow in [qualityRow, tuneRow, profileRow] { view.addRow(controlRow) }
+        configure(audioRow, label: "Audio:", controls: [exactAudioCheckbox])
+        exactAudioCheckbox.target = self
+        exactAudioCheckbox.action = #selector(changeAudio)
+        view.addRow(audioRow)
         if #available(macOS 15.0, *) { panel.showsContentTypes = true }
         else {
             configure(formatRow, label: "File format:", controls: [formatPopup])
@@ -91,6 +97,7 @@ final class ExportAccessory: NSObject {
             settings.tune = codec.tunes[max(0, tunePopup.indexOfSelectedItem)]
         }
         if codec == .prores { settings.proResProfile = ProResProfile.allCases[max(0, profilePopup.indexOfSelectedItem)] }
+        settings.exactAudio = codec != .lossless && exactAudioCheckbox.state == .on
         return settings
     }
 
@@ -123,6 +130,11 @@ final class ExportAccessory: NSObject {
     }
     /// Copies the stepper’s quality value into the editable field.
     @objc private func stepCRF() { crfField.integerValue = crfStepper.integerValue }
+    /// Remembers the explicit audio policy and refreshes the explanation of quality/timing trade-offs.
+    @objc private func changeAudio() {
+        if let settings = try? chosenSettings() { saved[codec] = settings }
+        refresh()
+    }
     /// Restores codec settings, shows applicable rows, and recalculates supported formats and
     /// layout.
     private func refresh() {
@@ -135,15 +147,21 @@ final class ExportAccessory: NSObject {
         qualityRow.isHidden = codec != .h264 && codec != .hevc
         tuneRow.isHidden = qualityRow.isHidden
         profileRow.isHidden = codec != .prores
+        audioRow.isHidden = codec == .lossless
+        exactAudioCheckbox.state = settings.exactAudio ? .on : .off
+        exactAudioCheckbox.needsDisplay = true
         let boundary = mode == .exact ? "Uses the marked frames." : "Uses the surrounding keyframes shown in the editor."
         let detail: String
         switch codec {
         case .lossless: detail = "Copies video and every audio track without further re-encoding."
-        case .h264: detail = "H.264 video, medium preset. Audio: AAC, 192 kbps per track."
-        case .hevc: detail = "10-bit HEVC video, medium preset. Audio: AAC, 192 kbps per track. CRF values are codec-specific."
-        case .prores: detail = "10-bit ProRes 422 video and 24-bit PCM audio. Uses MOV and creates large files. CRF and tune do not apply."
+        case .h264: detail = "H.264 video, medium preset."
+        case .hevc: detail = "10-bit HEVC video, medium preset. CRF values are codec-specific."
+        case .prores: detail = "10-bit ProRes 422 video. Uses MOV and creates large files. CRF and tune do not apply."
         }
-        descriptionLabel.stringValue = boundary + " " + detail
+        let audio = codec == .lossless ? "" : settings.exactAudio
+            ? (codec == .prores ? " Audio is trimmed exactly and re-encoded to 24-bit PCM." : " Audio is trimmed exactly and re-encoded to AAC at 192 kbps per track; audio quality may change.")
+            : " Every audio track is copied unchanged from the working copy. Audio cuts use packet boundaries; brief gaps, clicks, or small timing differences are possible at joins. Choose MOV if MP4 cannot hold the original audio format."
+        descriptionLabel.stringValue = boundary + " " + detail + audio
         updateFormats()
         view.needsLayout = true
         view.layoutSubtreeIfNeeded()
@@ -185,6 +203,50 @@ final class ExportAccessory: NSObject {
     private static func tuneTitle(_ tune: String) -> String {
         ["": "Default", "film": "Film", "animation": "Animation", "grain": "Grain", "stillimage": "Still image",
          "fastdecode": "Fast decode", "zerolatency": "Zero latency", "psnr": "PSNR (benchmark)", "ssim": "SSIM (benchmark)"][tune] ?? tune
+    }
+}
+
+/// A native checkbox with explicit drawing so the save panel shows it before its first click.
+@MainActor
+final class ExportCheckbox: NSButton {
+    override var wantsUpdateLayer: Bool { false }
+
+    /// Keeps native switch behavior and sizing while avoiding the panel's deferred themed drawing.
+    init(title: String) {
+        super.init(frame: .zero)
+        setButtonType(.switch)
+        self.title = title
+        font = .systemFont(ofSize: 13)
+        sizeToFit()
+        heightAnchor.constraint(equalToConstant: 28).isActive = true
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// Paints the checkbox and label directly; NSButton still handles toggling and accessibility.
+    override func draw(_ dirtyRect: NSRect) {
+        let box = NSRect(x: 2, y: bounds.midY - 7, width: 14, height: 14)
+        let outline = NSBezierPath(roundedRect: box, xRadius: 3, yRadius: 3)
+        let selected = state == .on
+        let ink: NSColor = isEnabled ? .labelColor : .disabledControlTextColor
+        let fill: NSColor = selected && isEnabled ? .controlAccentColor : .controlBackgroundColor
+        fill.setFill(); outline.fill()
+        (isHighlighted ? ink : NSColor.separatorColor).setStroke()
+        outline.lineWidth = 1; outline.stroke()
+        if selected {
+            (isEnabled ? NSColor.selectedControlTextColor : ink).setStroke()
+            let tick = NSBezierPath()
+            tick.move(to: NSPoint(x: box.minX + 3, y: box.midY))
+            tick.line(to: NSPoint(x: box.minX + 6, y: box.maxY - 4))
+            tick.line(to: NSPoint(x: box.maxX - 3, y: box.minY + 4))
+            tick.lineWidth = 1.8; tick.lineCapStyle = .round; tick.lineJoinStyle = .round
+            tick.stroke()
+        }
+        let label = NSAttributedString(string: title, attributes: [
+            .font: font ?? NSFont.systemFont(ofSize: 13), .foregroundColor: ink
+        ])
+        let height = ceil(label.size().height)
+        label.draw(in: NSRect(x: box.maxX + 6, y: bounds.midY - height / 2,
+                              width: max(0, bounds.width - box.maxX - 6), height: height))
     }
 }
 

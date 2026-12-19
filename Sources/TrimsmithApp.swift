@@ -4,27 +4,40 @@ import AVKit
 
 /// App entry point, single editor window, and native menu/keyboard commands.
 @main
+@MainActor
 struct TrimsmithApp: App {
-    @StateObject private var editor = EditorModel()
+    @StateObject private var editor: EditorModel
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    /// Gives AppKit ownership of the editor window while SwiftUI supplies its content and menus.
+    init() {
+        let session = EditorModel()
+        _editor = StateObject(wrappedValue: session)
+        delegate.editor = session
+        delegate.makeEditorWindow = { EditorWindowController(editor: session) }
+    }
     var body: some Scene {
-        // One editor owns one player/export session. WindowGroup would let system
-        // document/reopen events create extra views of that same shared session.
-        Window("Trimsmith", id: "editor") {
-            EditorView(editor: editor)
-                .frame(minWidth: 940, minHeight: 780)
-                .preferredColorScheme(.dark)
-                .onAppear { delegate.editor = editor }
-        }
-        .defaultSize(width: 1160, height: 880)
+        // A SwiftUI Window scene can be discarded during a Dock file-open event.
+        // Keep scene routing away from the editor's lifetime entirely: AppKit owns
+        // one persistent NSWindowController, and the delegate handles file events.
+        Settings { EmptyView() }
         .commands {
+            CommandGroup(replacing: .appSettings) { }
             CommandGroup(after: .appInfo) {
                 if let notices = Bundle.main.url(forResource: "README", withExtension: "txt", subdirectory: "ThirdParty") {
                     Button("Third-Party Licenses…") { NSWorkspace.shared.open(notices) }
                 }
             }
             CommandGroup(replacing: .newItem) {
-                Button("Open Video…", action: editor.openPanel).keyboardShortcut("o").disabled(editor.exporting)
+                Button("Open Video or Project…", action: editor.openPanel).keyboardShortcut("o").disabled(editor.exporting || editor.savingProject)
+            }
+            CommandGroup(replacing: .saveItem) {
+                Button("Save Project") { Task { await editor.saveProject() } }
+                    .keyboardShortcut("s").disabled(!editor.canSaveProject)
+                Button("Save Project As…") { Task { await editor.saveProject(asNew: true) } }
+                    .keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!editor.canSaveProject)
+                Divider()
+                Button("Recover Completed Exports…", action: editor.reviewRecoverableExports)
+                    .disabled(editor.recoverableExports.isEmpty || !editor.canManageExportRecovery)
             }
             CommandGroup(replacing: .undoRedo) {
                 Button(editor.editUndoManager.canUndo ? "Undo " + editor.editUndoManager.undoActionName : "Undo", action: editor.undo)
@@ -60,6 +73,27 @@ struct TrimsmithApp: App {
             }
         }
     }
+}
+
+/// Owns the editor independently of SwiftUI's external-event scene replacement.
+@MainActor
+final class EditorWindowController: NSWindowController {
+    /// Hosts the existing editor interface in one persistent native window.
+    init(editor: EditorModel) {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1160, height: 880),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.title = "Trimsmith"
+        window.identifier = NSUserInterfaceItemIdentifier("editor")
+        window.isReleasedWhenClosed = false
+        window.contentMinSize = NSSize(width: 940, height: 780)
+        window.contentView = NSHostingView(rootView: EditorView(editor: editor)
+            .frame(minWidth: 940, minHeight: 780).preferredColorScheme(.dark))
+        window.center()
+        super.init(window: window)
+        editor.editorWindow = window
+    }
+    /// Programmatic windows have no storyboard representation.
+    required init?(coder: NSCoder) { nil }
 }
 
 /// Embeds AVPlayerView for native video rendering; the editor provides its own playback controls.
@@ -153,9 +187,14 @@ struct EditorView: View {
             }
             Divider()
             HStack(spacing: 10) {
-                if editor.scanning || editor.exporting || editor.loading { ProgressView().controlSize(.small) }
+                if editor.scanning || editor.exporting || editor.loading || editor.savingProject { ProgressView().controlSize(.small) }
                 Text(editor.status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 Spacer()
+                if !editor.recoverableExports.isEmpty && !editor.exporting {
+                    Button("Recover Exports (\(editor.recoverableExports.count))", action: editor.reviewRecoverableExports)
+                        .tint(.orange).disabled(!editor.canManageExportRecovery)
+                        .help("Completed videos are kept locally until saved or explicitly discarded.")
+                }
                 if editor.exporting {
                     ExportProgressBar(progress: editor.progress).frame(width: 160, height: 6)
                     if editor.progress >= 0 {
@@ -173,6 +212,7 @@ struct EditorView: View {
         }
         .background(Color(red: 0.085, green: 0.095, blue: 0.105))
         .tint(accent)
+        .background(EditorWindowLifecycle(editor: editor))
         .alert(editor.exportWarning == nil ? "Trimsmith" : "Video saved — check playback", isPresented: Binding(
             get: { editor.error != nil || editor.exportWarning != nil },
             set: { if !$0 { editor.error = nil; editor.exportWarning = nil } }
@@ -190,6 +230,7 @@ struct EditorView: View {
                 ImportProgressView(editor: editor)
             }
         }
+        .sheet(isPresented: $editor.showExportRecovery) { ExportRecoveryView(editor: editor) }
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             guard !editor.exporting, let provider = providers.first else { return false }
             _ = provider.loadObject(ofClass: URL.self) { url, _ in
@@ -264,7 +305,7 @@ struct EditorView: View {
             }.pickerStyle(.segmented).labelsHidden().disabled(editor.exporting)
             Text(editor.mode == .lossless
                  ? "Copies the working copy’s video and audio. Ranges expand to surrounding keyframes; audio joins may have packet-level gaps."
-                 : "Cuts at the marked frames. Choose codec, quality, and tune in the save dialog. HDR re-encoding is not supported yet.")
+                    : "Cuts video at the marked frames. Audio is copied unchanged unless you select Exact audio cuts in the save dialog. HDR re-encoding is not supported yet.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Text("Keeps every audio track automatically. The original file stays unchanged.")
                 .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -286,6 +327,97 @@ struct EditorView: View {
             .buttonStyle(.plain).help(help).disabled(disabled)
     }
 
+}
+
+/// Lists durable completed exports and offers copying/reveal/discard without running encoders again.
+struct ExportRecoveryView: View {
+    @ObservedObject var editor: EditorModel
+    @State private var discardCandidate: RecoverableExport?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Label("Completed exports", systemImage: "externaldrive.badge.checkmark").font(.title2.weight(.semibold))
+            Text("These videos are already encoded and kept on this Mac. Retry saving or choose another location without encoding again. They use local disk space until saved successfully or explicitly discarded.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    ForEach(editor.recoverableExports) { item in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(item.destination.lastPathComponent).font(.headline)
+                            Text(item.details.created.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption).foregroundStyle(.secondary)
+                            Text("Destination: " + item.destination.deletingLastPathComponent().path)
+                                .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                            HStack {
+                                Button("Retry Save") { editor.retryRecoveredExport(item) }
+                                Button("Save Somewhere Else…") { editor.saveRecoveredExportElsewhere(item) }
+                                Button("Show in Finder") { editor.revealRecoveredExport(item) }
+                                Spacer(minLength: 0)
+                                Button("Discard…", role: .destructive) { discardCandidate = item }
+                            }.disabled(!editor.canManageExportRecovery)
+                        }.padding(14).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }.frame(maxHeight: 320)
+            HStack {
+                Spacer()
+                Button("Done") { editor.showExportRecovery = false }.keyboardShortcut(.defaultAction)
+            }
+        }.padding(24).frame(width: 680).preferredColorScheme(.dark)
+        .alert("Discard this completed export?", isPresented: Binding(
+            get: { discardCandidate != nil }, set: { if !$0 { discardCandidate = nil } })) {
+            Button("Discard", role: .destructive) {
+                if let item = discardCandidate { editor.discardRecoveredExport(item) }
+                discardCandidate = nil
+            }
+            Button("Cancel", role: .cancel) { discardCandidate = nil }
+        } message: { Text("This removes the local completed video. Saving it later would require exporting again. Your source video and editing project will remain unchanged.") }
+    }
+}
+
+/// Updates the native title and edited indicator without replacing AppKit's window delegate.
+struct EditorWindowLifecycle: NSViewRepresentable {
+    @ObservedObject var editor: EditorModel
+
+    /// A view that waits until AppKit attaches it before updating document presentation.
+    final class WindowProbe: NSView {
+        var attach: ((NSWindow) -> Void)?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { attach?(window) }
+        }
+    }
+
+    /// Keeps document presentation in sync while the application delegate handles closing.
+    @MainActor final class Coordinator: NSObject {
+        var editor: EditorModel
+
+        /// Keeps the owning editing session available for close requests.
+        init(editor: EditorModel) { self.editor = editor }
+
+        /// Updates only the editor's title and native unsaved-document dot, excluding sheets.
+        func attach(_ window: NSWindow) {
+            guard window.sheetParent == nil, !(window is NSPanel) else { return }
+            editor.editorWindow = window
+            window.isDocumentEdited = editor.hasUnsavedChanges
+            window.title = editor.projectURL?.deletingPathExtension().lastPathComponent ?? "Trimsmith"
+        }
+
+    }
+
+    /// Creates the delegate owner for this editor view.
+    func makeCoordinator() -> Coordinator { Coordinator(editor: editor) }
+
+    /// Updates document presentation as soon as the invisible probe joins its window.
+    func makeNSView(context: Context) -> WindowProbe {
+        let probe = WindowProbe()
+        probe.attach = { [weak coordinator = context.coordinator] window in coordinator?.attach(window) }
+        return probe
+    }
+
+    /// Refreshes AppKit's document title/edited indicator after model changes.
+    func updateNSView(_ view: WindowProbe, context: Context) {
+        if let window = view.window { context.coordinator.attach(window) }
+    }
 }
 
 /// Modal preparation/indexing progress that blocks editing until the replacement source is ready.
@@ -312,16 +444,26 @@ struct ImportProgressView: View {
     }
 }
 
-/// Explains proposed conversions/omissions and collects the optional deinterlacing choice.
+/// Explains import changes and collects per-track AAC and optional deinterlacing choices.
 struct ImportReviewView: View {
     let plan: ImportPlan
     let confirm: (ImportPlan) -> Void
     let cancel: () -> Void
     @State private var deinterlace = false
-    /// Returns a copy of the inspected plan with the sheet’s current deinterlacing choice.
+    @State private var audioConversions: Set<Int> = []
+    /// Preserves reviewed choices when an import returns for a playback-compatibility warning.
+    init(plan: ImportPlan, confirm: @escaping (ImportPlan) -> Void, cancel: @escaping () -> Void) {
+        self.plan = plan
+        self.confirm = confirm
+        self.cancel = cancel
+        _deinterlace = State(initialValue: plan.deinterlace)
+        _audioConversions = State(initialValue: plan.optionalAudioConversions)
+    }
+    /// Returns the inspected plan with the sheet’s current video and audio choices.
     private var selection: ImportPlan {
         var chosen = plan
         chosen.deinterlace = deinterlace
+        chosen.optionalAudioConversions = audioConversions
         return chosen
     }
     /// Uses outcome colors for stream reports while leaving explanatory notes secondary grey.
@@ -342,7 +484,23 @@ struct ImportReviewView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     ForEach(Array(selection.reports.enumerated()), id: \.offset) { _, report in
-                        Text(report.text).foregroundStyle(reportColor(report.outcome)).frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(report.text).foregroundStyle(reportColor(report.outcome)).frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                            if let index = report.audioIndex,
+                               let track = plan.audioTracks.first(where: { $0.index == index }) {
+                                Toggle("Convert to AAC (192 kb/s)", isOn: Binding(
+                                    get: { selection.convertsAudio(track) },
+                                    set: { enabled in
+                                        if enabled { audioConversions.insert(index) }
+                                        else { audioConversions.remove(index) }
+                                    }))
+                                    .disabled(plan.requiresAudioConversion(track))
+                                Text(plan.requiresAudioConversion(track)
+                                     ? "Conversion is required for playback in Trimsmith."
+                                     : "Optional. Keep unchecked to preserve the original audio without quality loss.")
+                                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
                     }
                 }.padding(14)
             }.frame(maxHeight: 280).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))

@@ -57,20 +57,18 @@ final class SpeedDialView: NSView {
         }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    /// Positions labels from track geometry rather than the slider’s cached or animated thumb
-    /// position.
+    /// Positions labels from current view bounds, including before the slider has drawn once.
     override func layout() {
         super.layout()
         // Leave room for the widest endpoint label on either side of the track.
         slider.frame = NSRect(x: 16, y: 14, width: max(0, bounds.width - 32), height: 26)
         guard let cell = slider.cell as? NSSliderCell else { return }
-        // Sampling knobRect after changing values returned the same cached thumb
-        // position in the live app. Fixed track geometry keeps all five labels
-        // correctly centered even while the native thumb animates.
-        let track = cell.barRect(flipped: slider.isFlipped)
+        // barRect can still describe the previous cell width immediately after
+        // resizing (especially at launch). Use the bounds we just assigned instead
+        // of cached drawing geometry, and allow for the knob at both endpoints.
         let inset = cell.knobThickness / 2
-        let first = slider.frame.minX + track.minX + inset
-        let travel = max(0, track.width - cell.knobThickness)
+        let first = slider.frame.minX + slider.bounds.minX + inset
+        let travel = max(0, slider.bounds.width - cell.knobThickness)
         for (index, label) in labels.enumerated() {
             let center = first + travel * CGFloat(index) / CGFloat(labels.count - 1)
             label.frame = NSRect(x: center - 20, y: 0, width: 40, height: 14)

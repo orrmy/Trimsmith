@@ -9,9 +9,10 @@ struct EditorTests {
     /// Waits with a deadline while yielding the main actor so AVFoundation and editor tasks can
     /// complete.
     @MainActor
-    static func waitUntil(_ message: String, _ condition: () -> Bool) async throws {
+    static func waitUntil(_ message: String, approvingImport editor: EditorModel? = nil, _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(8)
         while !condition() {
+            if let editor, editor.pendingImport != nil { editor.confirmImport() }
             guard Date() < deadline else { throw MediaError(message: "Timed out: \(message)") }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
@@ -33,9 +34,11 @@ struct EditorTests {
         let editor = EditorModel(tools: tools)
         // Launch Services may send the document before the SwiftUI window attaches.
         let delegate = AppDelegate()
+        precondition(!delegate.applicationShouldTerminateAfterLastWindowClosed(NSApplication.shared),
+                     "A transient last-window event during a Dock open must not terminate the import")
         delegate.openURLs([source])
         delegate.editor = editor
-        try await waitUntil("cold-launch file opening") { editor.ready || editor.error != nil }
+        try await waitUntil("cold-launch file opening", approvingImport: editor) { editor.ready || editor.error != nil }
         precondition(editor.error == nil && editor.originalSource == source && editor.keyframes.count == 4)
         precondition(!editor.canUndo && editor.clips.isEmpty && !editor.canExport)
         let points = [CutPoint(kind: .end, time: 0.2), CutPoint(kind: .start, time: 0.52),
@@ -226,6 +229,34 @@ struct EditorTests {
         precondition(editor.ready && editor.originalSource == source && editor.source == firstCopy, "Failed import must preserve the current edit")
         editor.error = nil
         editor.addCut(.start, at: 0); editor.addCut(.end, at: 1)
+        precondition(editor.hasUnsavedChanges)
+        let projectURL = root.appendingPathComponent("resume-" + UUID().uuidString + ".trimsmith", isDirectory: true)
+        let firstSave = await editor.saveProject(to: projectURL)
+        precondition(firstSave && !editor.hasUnsavedChanges)
+        editor.addCut(.start, at: 0.5)
+        precondition(editor.hasUnsavedChanges)
+        let secondSave = await editor.saveProject(to: projectURL)
+        precondition(secondSave && !editor.hasUnsavedChanges, "Saving again must safely replace the complete project")
+        editor.undo()
+        precondition(editor.hasUnsavedChanges, "Undo across a save must mark the project edited")
+        editor.redo()
+        precondition(!editor.hasUnsavedChanges, "Redo back to the saved edits must clear the edited state")
+        let projectDocument = try EditingProject.read(from: projectURL)
+        precondition(projectDocument.edits.cutPoints == editor.cutPoints)
+        let embeddedMedia = try Data(contentsOf: projectURL.appendingPathComponent("Media.mov"))
+        let preparedMedia = try Data(contentsOf: firstCopy)
+        precondition(embeddedMedia == preparedMedia, "Projects must preserve the prepared timeline byte-for-byte")
+        let resumed = EditorModel(tools: tools)
+        resumed.open(projectURL)
+        try await waitUntil("reopening editing project") { resumed.ready || resumed.error != nil }
+        precondition(resumed.error == nil && !resumed.hasUnsavedChanges && resumed.projectURL == projectURL)
+        precondition(resumed.cutPoints == editor.cutPoints && resumed.mode == editor.mode)
+        precondition(resumed.originalSource?.standardizedFileURL == source.standardizedFileURL && resumed.source != editor.source)
+        precondition(abs(resumed.position - projectDocument.position) < 0.001 && resumed.speedIndex == projectDocument.speedIndex)
+        resumed.addCut(.end, at: 2)
+        let refusedSave = await resumed.saveProject(to: root.appendingPathComponent("not-a-project.mp4"))
+        precondition(!refusedSave && resumed.hasUnsavedChanges, "Failed saves must retain unsaved edits")
+        await resumed.shutdown()
         editor.open(root.appendingPathComponent("extra-tracks.mkv"))
         try await waitUntil("import review") { editor.pendingImport != nil || editor.error != nil }
         precondition(editor.pendingImport?.omissions.count == 3 && !editor.ready)
@@ -261,7 +292,7 @@ struct EditorTests {
         precondition(editor.error == nil && editor.originalSource == silent)
         precondition(!FileManager.default.fileExists(atPath: firstCopy.path), "Replaced copy must be removed")
         editor.open(disguised)
-        try await waitUntil("TS import") { editor.ready || editor.error != nil }
+        try await waitUntil("TS import", approvingImport: editor) { editor.ready || editor.error != nil }
         precondition(editor.error == nil && editor.originalSource == disguised && editor.source != disguised)
         let lastCopy = editor.source!
         await editor.shutdown()
@@ -296,7 +327,7 @@ struct EditorTests {
         let slowTools = Toolchain(ffmpeg: tools.ffmpeg, ffprobe: wrapper)
         let loading = EditorModel(tools: slowTools)
         loading.open(slow)
-        try await waitUntil("active slow indexing") { loading.scanning && loading.indexingProgress > 0.1 }
+        try await waitUntil("active slow indexing", approvingImport: loading) { loading.scanning && loading.indexingProgress > 0.1 }
         precondition(!loading.ready && !loading.canExport && loading.player.currentItem == nil)
         loading.togglePlayback(); loading.step(1); loading.seek(3); loading.setIn(); loading.addCut(.start, at: 1)
         precondition(loading.player.rate == 0 && loading.position == 0 && loading.cutPoints.isEmpty && loading.clips.isEmpty)
@@ -309,11 +340,11 @@ struct EditorTests {
         precondition(!loading.scanning && !loading.loading && !loading.ready)
 
         loading.open(slow)
-        try await waitUntil("second slow indexing") { loading.scanning && loading.indexingProgress > 0.1 }
+        try await waitUntil("second slow indexing", approvingImport: loading) { loading.scanning && loading.indexingProgress > 0.1 }
         loading.cancelLoading()
         precondition(!loading.scanning && !loading.loading && loading.source == nil)
         loading.open(source)
-        try await waitUntil("replacement after cancellation") { loading.ready || loading.error != nil }
+        try await waitUntil("replacement after cancellation", approvingImport: loading) { loading.ready || loading.error != nil }
         precondition(loading.error == nil && loading.originalSource == source && loading.keyframes.count == 4)
         await loading.shutdown()
         print("PASS: playhead seek/drag/" + (nativeFrameCheck ? "frame/" : "") + "keyframe undo-redo, selection without seeking or pausing, edit undo/redo and redo branching, playback speed including native restarts, automatic chronological selections, unused/adjacent/duplicate cuts, cut deletion undo/redo, four boundary previews and EOF, selection/mode preview refresh, local-copy isolation/cleanup, failed/declined-import preservation, conversion/deinterlacing approval, TS import, cold/warm document opening, playback gate, progress, active probe kill, prompt shutdown, cancel and replacement")

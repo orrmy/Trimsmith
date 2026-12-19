@@ -145,6 +145,55 @@ struct EngineTests {
         precondition(preservedBytes == payload)
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix(".FrameCut-") }
         precondition(leftovers.isEmpty, "Partial saves must be cleaned up")
+        // A destination failure must retain the expensive finished encode, including across restarts.
+        let blockedParent = root.appendingPathComponent("blocked-save-" + UUID().uuidString)
+        try Data("not a directory".utf8).write(to: blockedParent)
+        for mode in ExportMode.allCases {
+            let unavailable = blockedParent.appendingPathComponent("completed-\(mode.id).mp4")
+            let failed: RecoverableExport
+            do {
+                try await MediaEngine.export(source: source, clips: [Clip(start: 0, end: 2)], mode: mode,
+                    destination: unavailable, tools: tools, expectedVideoFrames: 50) { _, _ in }
+                fatalError("An unavailable destination must fail")
+            } catch let error as ExportSaveFailure { failed = error.recovery }
+            let completedBytes = try Data(contentsOf: failed.url)
+            precondition(!completedBytes.isEmpty)
+            let restarted = try RecoverableExport.pending().first { $0.id == failed.id }!
+            precondition(restarted.destination == unavailable, "Recovery must rediscover the destination after a restart")
+            let originalBeforeRefusal = try Data(contentsOf: source)
+            do {
+                try await MediaEngine.saveRecoveredExport(restarted, to: source) { _, _ in }
+                fatalError("A recovered save must not overwrite its source")
+            } catch is ExportSaveFailure { }
+            let originalAfterRefusal = try Data(contentsOf: source)
+            precondition(originalAfterRefusal == originalBeforeRefusal)
+            let recoveredTarget = root.appendingPathComponent("recovered-\(mode.id)-" + UUID().uuidString + ".mp4")
+            let oldOutput = Data("existing destination".utf8)
+            try oldOutput.write(to: recoveredTarget)
+            let interruptedSave = Task {
+                try await MediaEngine.saveRecoveredExport(restarted, to: recoveredTarget) { value, _ in
+                    if value > 0 { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+            }
+            do { _ = try await interruptedSave.value; fatalError("Cancelled recovery save must fail") }
+            catch is ExportSaveFailure { }
+            let stillLocal = try Data(contentsOf: restarted.url)
+            let stillOld = try Data(contentsOf: recoveredTarget)
+            precondition(stillLocal == completedBytes && stillOld == oldOutput,
+                         "Interrupted copying must preserve both the local completed video and old destination")
+            let afterRestart = try RecoverableExport.pending().first { $0.id == restarted.id }!
+            // This API has no encoder/toolchain argument: recovery only copies bytes.
+            try await MediaEngine.saveRecoveredExport(afterRestart, to: recoveredTarget) { _, _ in }
+            let recoveredBytes = try Data(contentsOf: recoveredTarget)
+            precondition(recoveredBytes == completedBytes, "Retry must save the exact finished encode")
+            precondition(!FileManager.default.fileExists(atPath: afterRestart.directory.path),
+                         "Successful publication must remove the recovery copy")
+        }
+        let unfinished = try RecoverableExport.create(destination: root.appendingPathComponent("unfinished.mp4"), protectedURLs: [])
+        try Data("partial encoder output".utf8).write(to: unfinished.preparingURL)
+        let discovered = try RecoverableExport.pending()
+        precondition(!discovered.contains { $0.id == unfinished.id }, "Incomplete encodes must never appear as recoverable completed videos")
+        try unfinished.discard()
         // Codec/quality choices must affect the real encoder while retaining exact cuts.
         precondition(ExportSettings.defaults(for: ExportMode.lossless).codec == .lossless)
         precondition(ExportSettings.defaults(for: ExportMode.exact).codec == .hevc)
@@ -162,7 +211,7 @@ struct EngineTests {
             precondition(video["codec_name"] as? String == (codec == .h264 ? "h264" : codec == .hevc ? "hevc" : "prores"))
             precondition(video["nb_read_frames"] as? String == "52", "Every codec must retain the exact selected frame count")
             let audio = streams.first { $0["codec_type"] as? String == "audio" }!
-            precondition(audio["codec_name"] as? String == (codec == .prores ? "pcm_s24le" : "aac"))
+            precondition(audio["codec_name"] as? String == "aac", "Video codec selection must not convert copied audio")
             if codec == .hevc {
                 precondition(video["codec_tag_string"] as? String == "hvc1" && video["pix_fmt"] as? String == "yuv420p10le")
             }
@@ -188,7 +237,7 @@ struct EngineTests {
         }
         let stillPreserved = try Data(contentsOf: exact)
         precondition(stillPreserved == before, "Invalid settings must preserve an existing export")
-        print("PASS: H.264/10-bit HEVC/ProRes HQ exact exports, animation tunes, CRF quality changes, invalid-setting preservation, keyframes, snapping, overlap rejection, exact frame counts (with/without audio), H.264/HEVC lossless frame hashes and boundaries, open-GOP warning with saved output, bounded checks, hard-failure preservation, overwrite, cancellation")
+        print("PASS: encoded/lossless export recovery after failed and cancelled saving, restart discovery, byte-identical retry without encoding, source protection, incomplete-output exclusion; H.264/10-bit HEVC/ProRes HQ exact exports, animation tunes, CRF quality changes, invalid-setting preservation, keyframes, snapping, overlap rejection, exact frame counts (with/without audio), H.264/HEVC lossless frame hashes and boundaries, open-GOP warning with saved output, bounded checks, hard-failure preservation, overwrite, cancellation")
         print("Fixtures: \(root.path)")
     }
 }

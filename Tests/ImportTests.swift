@@ -30,7 +30,7 @@ struct ImportTests {
                 _ = try await Command().run(tools.ffmpeg, ["-v", "error", "-y", "-i", source.path, "-c", "copy", file.path])
             }
             let plan = try await ImportEngine.inspect(file, tools: tools)
-            precondition(!plan.needsConfirmation && !plan.convertVideo && !plan.convertAudio)
+            precondition(plan.needsConfirmation && !plan.convertVideo && !plan.convertAudio)
             let copy = try await ImportEngine.prepare(plan, tools: tools) { _ in }
             precondition(copy.url != file && copy.url.pathExtension == "mov")
             let copiedHashes = try await hashes(copy.url)
@@ -65,8 +65,12 @@ struct ImportTests {
         let ac3 = root.appendingPathComponent("ac3.mkv")
         _ = try await Command().run(tools.ffmpeg, ["-v", "error", "-y", "-i", source.path, "-c:v", "copy", "-c:a", "ac3", ac3.path])
         let audioPlan = try await ImportEngine.inspect(ac3, tools: tools)
-        precondition(audioPlan.needsConfirmation && !audioPlan.convertVideo && audioPlan.convertAudio)
-        let audioCopy = try await ImportEngine.prepare(audioPlan, tools: tools) { _ in }
+        precondition(audioPlan.needsConfirmation && !audioPlan.convertVideo &&
+                     audioPlan.convertAudio == audioPlan.audioTracks[0].needsConversion)
+        var audioChoice = audioPlan
+        audioChoice.optionalAudioConversions.insert(audioPlan.audioTracks[0].index)
+        precondition(audioChoice.convertAudio, "Explicit AAC conversion must apply even when copying is supported")
+        let audioCopy = try await ImportEngine.prepare(audioChoice, tools: tools) { _ in }
         let audioMetadata = try await metadata(audioCopy.url)
         precondition((audioMetadata["streams"] as! [[String: Any]]).contains { $0["codec_name"] as? String == "aac" })
         let audioCopyHashes = try await hashes(audioCopy.url)
@@ -108,13 +112,13 @@ struct ImportTests {
             "-disposition:a:0", "0", "-disposition:a:1", "default", "-disposition:a:2", "visual_impaired", multi.path])
         let multiPlan = try await ImportEngine.inspect(multi, tools: tools)
         precondition(multiPlan.audioTracks.count == 3 && multiPlan.omissions.isEmpty)
-        precondition(multiPlan.audioTracks.map(\.needsConversion) == [false, true, false])
+        precondition(!multiPlan.audioTracks[0].needsConversion && !multiPlan.audioTracks[2].needsConversion)
         let multiCopy = try await ImportEngine.prepare(multiPlan, tools: tools) { _ in }
         /// Hashes copied audio packet data to detect any unintended re-encoding.
         func packetHash(_ file: URL, track: Int) async throws -> Data {
             try await Command().run(tools.ffmpeg, ["-v", "error", "-i", file.path, "-map", "0:a:\(track)", "-c", "copy", "-f", "hash", "-hash", "sha256", "-"])
         }
-        for track in [0, 2] {
+        for track in multiPlan.audioTracks.indices where !multiPlan.convertsAudio(multiPlan.audioTracks[track]) {
             let before = try await packetHash(multi, track: track)
             let after = try await packetHash(multiCopy.url, track: track)
             precondition(before == after, "Compatible audio must be copied without re-encoding")
@@ -145,8 +149,8 @@ struct ImportTests {
         }
         try await checkTracks(multiCopy.url, duration: 8)
         let compatibleMultiPlan = try await ImportEngine.inspect(multiCopy.url, tools: tools)
-        precondition(compatibleMultiPlan.audioTracks.count == 3 && !compatibleMultiPlan.needsConfirmation,
-                     "Multiple compatible audio tracks must not require a track-selection review")
+        precondition(compatibleMultiPlan.audioTracks.count == 3 && compatibleMultiPlan.needsConfirmation && !compatibleMultiPlan.convertAudio,
+                     "Compatible audio stays unchanged by default while offering optional conversion")
         for mode in ExportMode.allCases {
             for ext in ["mov", "mp4"] {
                 let output = root.appendingPathComponent("multi-audio-\(mode.id).\(ext)")
@@ -183,8 +187,14 @@ struct ImportTests {
         precondition(progressiveHashes.count == 2 * interlacedOriginalHashes.count, "One progressive frame per field must retain field-rate motion")
         let mpeg2 = root.appendingPathComponent("interlaced-mpeg2.ts")
         _ = try await Command().run(tools.ffmpeg, ["-v", "error", "-y", "-i", interlaced.path, "-c:v", "mpeg2video", "-flags", "+ilme+ildct", "-field_order", "tt", mpeg2.path])
-        let mpeg2Plan = try await ImportEngine.inspect(mpeg2, tools: tools)
-        precondition(mpeg2Plan.isInterlaced && mpeg2Plan.convertVideo && !mpeg2Plan.deinterlace)
+        var mpeg2Plan = try await ImportEngine.inspect(mpeg2, tools: tools)
+        precondition(mpeg2Plan.isInterlaced && !mpeg2Plan.convertVideo && !mpeg2Plan.deinterlace)
+        let copiedMPEG2 = try await ImportEngine.prepare(mpeg2Plan, tools: tools) { _ in }
+        let originalMPEG2Hashes = try await hashes(mpeg2)
+        let copiedMPEG2Hashes = try await hashes(copiedMPEG2.url)
+        precondition(originalMPEG2Hashes == copiedMPEG2Hashes, "MPEG-2 must copy without changing decoded frames")
+        // Keep the fallback encoder's field-order coverage as well as the default copy check.
+        mpeg2Plan.convertVideo = true
         let mpeg2Copy = try await ImportEngine.prepare(mpeg2Plan, tools: tools) { _ in }
         let mpeg2Metadata = try await metadata(mpeg2Copy.url)
         let mpeg2Stream = (mpeg2Metadata["streams"] as! [[String: Any]])[0]
@@ -194,8 +204,9 @@ struct ImportTests {
         let bottom = root.appendingPathComponent("interlaced-bottom-mpeg2.ts")
         _ = try await Command().run(tools.ffmpeg, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=50:duration=2",
             "-vf", "tinterlace=interleave_bottom", "-c:v", "mpeg2video", "-flags", "+ilme+ildct", "-field_order", "bb", bottom.path])
-        let bottomPlan = try await ImportEngine.inspect(bottom, tools: tools)
-        precondition(bottomPlan.fieldOrder == "bb" && bottomPlan.convertVideo && !bottomPlan.deinterlace)
+        var bottomPlan = try await ImportEngine.inspect(bottom, tools: tools)
+        precondition(bottomPlan.fieldOrder == "bb" && !bottomPlan.convertVideo && !bottomPlan.deinterlace)
+        bottomPlan.convertVideo = true
         let bottomCopy = try await ImportEngine.prepare(bottomPlan, tools: tools) { _ in }
         let bottomMetadata = try await metadata(bottomCopy.url)
         let bottomOrder = (bottomMetadata["streams"] as! [[String: Any]])[0]["field_order"] as? String ?? ""
