@@ -16,7 +16,27 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install test tools
+        if: matrix.runner != 'macos-15-intel'
         run: HOMEBREW_NO_AUTO_UPDATE=1 brew install ffmpeg
+      # Homebrew no longer supplies Intel bottles. These tools use the same
+      # pinned recipe as our current release; update this pin when that recipe changes.
+      - name: Extract pinned Intel test tools
+        if: matrix.runner == 'macos-15-intel'
+        run: |
+          trimsmith_image="$RUNNER_TEMP/Trimsmith-test-tools.dmg"
+          trimsmith_mount="$RUNNER_TEMP/trimsmith-test-tools-image"
+          trimsmith_tools="$RUNNER_TEMP/trimsmith-test-tools"
+          curl --fail --location --retry 3 --max-time 300 \
+            --output "$trimsmith_image" \
+            https://github.com/orrmy/Trimsmith/releases/download/v0.1.0/Trimsmith-0.1.0-universal.dmg
+          printf '%s  %s\n' '461b234b55a08c9bc96831ead5e66dd3ccdc1e799e57ef7278f3e8d2c6227b75' "$trimsmith_image" | shasum -a 256 -c -
+          mkdir -p "$trimsmith_mount" "$trimsmith_tools"
+          hdiutil attach -readonly -nobrowse -mountpoint "$trimsmith_mount" "$trimsmith_image"
+          trap 'hdiutil detach "$trimsmith_mount"' EXIT
+          cp "$trimsmith_mount/Trimsmith.app/Contents/Resources/bin/ffmpeg" "$trimsmith_tools/"
+          cp "$trimsmith_mount/Trimsmith.app/Contents/Resources/bin/ffprobe" "$trimsmith_tools/"
+          echo "TEST_TOOL_DIR=$trimsmith_tools" >> "$GITHUB_ENV"
+          "$trimsmith_tools/ffmpeg" -version
       - name: Build native app
         run: ./scripts/build.sh
       - name: Run media and headless editor checks

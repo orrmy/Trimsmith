@@ -41,7 +41,7 @@ Run integration tests using the bundled executables instead of Homebrew:
 TEST_TOOL_DIR="$PWD/build/tools/arm64/bin" ./scripts/test.sh
 ```
 
-For Intel, run the same test command with the x86_64 tools on an Intel Mac. Cross-compilation and static inspection on Apple Silicon do not substitute for an Intel runtime test. The GitHub checks run the tests on both architectures with locally installed tools; release-tool runtime validation should use the exact bundled builds too.
+For Intel, run the same test command with the x86_64 tools on an Intel Mac. Cross-compilation and static inspection on Apple Silicon do not substitute for an Intel runtime test. The GitHub checks use Homebrew tools on Apple Silicon and checksum-pinned tools extracted from a public Trimsmith DMG on Intel, avoiding lengthy source builds where Homebrew bottles are unavailable. Update the Intel DMG/checksum pin when the bundled tool recipe changes. Release-tool runtime validation should use the exact bundled builds too.
 
 ## Signing and notarization
 
